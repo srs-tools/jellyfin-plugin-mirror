@@ -1,0 +1,56 @@
+# Copies IAmParadox's Jellyfin plugin catalog here every 6 hours.
+# Jellyfin reads raw.githubusercontent.com/srs-tools/jellyfin-plugin-mirror/main/manifest.json,
+# which answers in well under a second (the original can take 50-100 s for Jellyfin's client).
+# Only the catalog is copied: plugin files still download from the author's GitHub releases,
+# and Jellyfin checks each download against the checksum in the catalog.
+name: mirror
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the catalog
+        run: |
+          curl -fsSL --retry 4 --retry-delay 20 --max-time 170 \
+            -o new.json https://www.iamparadox.dev/jellyfin/plugins/manifest.json
+
+      - name: Check it is a real plugin catalog, then format it
+        run: |
+          python3 - <<'EOF'
+          import json, sys
+          data = json.load(open('new.json'))
+          ok = isinstance(data, list) and len(data) >= 3 and all(
+              isinstance(p, dict) and p.get('guid') and p.get('name') and isinstance(p.get('versions'), list) and p['versions']
+              and all(v.get('sourceUrl', '').startswith('https://github.com/') and v.get('checksum') for v in p['versions'])
+              for p in data)
+          if not ok:
+              sys.exit('Not a valid plugin catalog; keeping the previous copy.')
+          json.dump(data, open('manifest.json', 'w'), indent=1, ensure_ascii=False)
+          open('manifest.json', 'a').write('\n')
+          print(f'{len(data)} plugins: ' + ', '.join(p['name'] for p in data))
+          EOF
+          rm new.json
+
+      - name: Commit if it changed
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add manifest.json
+          if git diff --cached --quiet; then echo 'No change.'; exit 0; fi
+          git commit -m 'Update IAmParadox catalog'
+          git push
